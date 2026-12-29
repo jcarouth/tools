@@ -1,0 +1,927 @@
+#!/usr/bin/env python3
+"""repo-standards: check a git repository against personal repo standards.
+
+Default run reports and changes nothing. --fix shows each change and asks first.
+Requires Python 3.11+ (tomllib), git, and gh. No third-party packages.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+TOOL_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = Path(
+    os.environ.get("REPO_STANDARDS_CONFIG", "~/.config/repo-standards/standards.toml")
+).expanduser()
+GITHUB_ACTIONS_APP_ID = 15368  # pins required checks to GitHub Actions, not any commit status
+
+BUILTIN_DEFAULTS = {
+    "identity": {"require_local": True},
+    "settings": {
+        "allow_merge_commit": True,
+        "allow_squash_merge": False,
+        "allow_rebase_merge": False,
+        "merge_commit_title": "PR_TITLE",
+        "merge_commit_message": "PR_BODY",
+        "delete_branch_on_merge": True,  # set to false to require it off; omit-able per owner
+    },
+    "protection": {
+        "require_pull_request": True,
+        "forbid_linear_history": True,
+        "required_merge_method": "merge",
+        "required_checks": ["conventional-title"],
+    },
+    "commits": {
+        "pr_title_workflow": True,
+        "workflow_path": ".github/workflows/pr-title.yml",
+        "template": str(TOOL_DIR / "templates" / "pr-title.yml"),
+        "branch": "ci/pr-title-check",
+    },
+}
+IDENTITY_KEYS = ("gh_login", "git_email", "git_name")
+GROUP_ORDER = ["identity", "settings", "commits", "protection"]  # fix order: workflow PR before required check
+
+PASS, FAIL, UNKNOWN, SKIP = "PASS", "FAIL", "UNKNOWN", "SKIP"
+
+
+# --------------------------------------------------------------------------- results
+
+@dataclass
+class Fix:
+    summary: str
+    commands: list[str]
+    apply: Callable[[], None]
+    note: str = ""
+
+
+@dataclass
+class Result:
+    status: str
+    message: str
+    details: list[str] = field(default_factory=list)
+    fix: Fix | None = None
+    manual: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Check:
+    id: str
+    group: str
+    title: str
+    fn: Callable[["Context"], Result]
+
+
+CHECKS: list[Check] = []
+
+
+def check(id: str, group: str, title: str):
+    def deco(fn):
+        CHECKS.append(Check(id, group, title, fn))
+        return fn
+    return deco
+
+
+# --------------------------------------------------------------------------- process helpers
+
+class GhError(Exception):
+    def __init__(self, msg: str, http: int | None = None):
+        super().__init__(msg)
+        self.http = http
+
+
+class GhAuthError(GhError):
+    """401 / Bad credentials: the user must fix gh auth; never worked around."""
+
+
+class PlanUnavailable(GhError):
+    """403 'Upgrade to GitHub Pro': rulesets/protection don't exist for private repos on this plan."""
+
+
+AUTH_HELP = "gh returned 401 Bad credentials. Run `gh auth status` and `gh auth login`, then re-run."
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None,
+        input: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, env=env, input=input, capture_output=True, text=True,
+                          stdin=None if input is not None else subprocess.DEVNULL)
+
+
+def git(ctx_root: Path, *args: str) -> str | None:
+    p = run(["git", *args], cwd=ctx_root)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+# --------------------------------------------------------------------------- config
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load_standards(path: Path, owner: str | None) -> tuple[dict, dict | None, str | None]:
+    """Return (merged standards, identity mapping or None, config warning or None)."""
+    raw: dict = {}
+    warning = None
+    if path.exists():
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+    else:
+        warning = f"no standards file at {path}; using built-in defaults, no identities mapped"
+    std = deep_merge(BUILTIN_DEFAULTS, raw.get("defaults", {}))
+    ident = None
+    owners = {k.lower(): v for k, v in raw.get("owners", {}).items()}
+    if owner and owner.lower() in owners:
+        entry = owners[owner.lower()]
+        ident = {k: entry.get(k) for k in IDENTITY_KEYS}
+        std = deep_merge(std, {k: v for k, v in entry.items() if k not in IDENTITY_KEYS})
+    std["commits"]["template"] = str(Path(std["commits"]["template"]).expanduser())
+    return std, ident, warning
+
+
+# --------------------------------------------------------------------------- remote parsing
+
+def parse_remote(url: str) -> tuple[str, str, str] | None:
+    """Return (resolved_host, owner, repo) for scp-like, ssh:// and https:// URLs."""
+    m = re.match(r"^https?://(?:[^@/]+@)?(?P<host>[^/:]+)(?::\d+)?/(?P<path>.+?)(?:\.git)?/?$", url)
+    ssh = False
+    if not m:
+        m = re.match(r"^(?:ssh://)?(?:[^@/]+@)?(?P<host>[^:/]+)(?::\d+)?[:/](?P<path>.+?)(?:\.git)?/?$", url)
+        ssh = True
+    if not m:
+        return None
+    host, parts = m["host"], m["path"].strip("/").split("/")
+    if len(parts) != 2:
+        return None
+    if ssh and host != "github.com":
+        # SSH host aliases (e.g. github-work in ~/.ssh/config) resolve to their real HostName.
+        p = run(["ssh", "-G", host])
+        for line in p.stdout.splitlines():
+            if line.startswith("hostname "):
+                host = line.split(None, 1)[1].strip()
+                break
+    return host.lower(), parts[0], parts[1]
+
+
+# --------------------------------------------------------------------------- context
+
+class Context:
+    def __init__(self, root: Path, remote: str, owner_override: str | None, config: Path):
+        self.root = root
+        self.remote = remote
+        self.remote_url = git(root, "remote", "get-url", remote)
+        parsed = parse_remote(self.remote_url) if self.remote_url else None
+        self.host, self.owner, self.repo = parsed if parsed else (None, None, None)
+        if owner_override:
+            self.owner = owner_override
+        self.is_github = self.host == "github.com"
+        self.std, self.ident, self.config_warning = load_standards(config, self.owner)
+        self.notes: list[str] = []
+        self._cache: dict = {}
+        self._token: str | None = None
+        self.github_unavailable: str | None = None
+        if not self.is_github:
+            if not self.remote_url:
+                self.github_unavailable = f"no '{remote}' remote"
+            else:
+                self.github_unavailable = f"remote '{remote}' is not GitHub ({self.host or self.remote_url})"
+        elif run(["gh", "--version"]).returncode != 0:
+            self.github_unavailable = "gh is not installed"
+        else:
+            self._pick_token()
+
+    # -- gh plumbing
+
+    def _pick_token(self):
+        """Read GitHub as the account mapped to this owner, so a wrong *active* account
+        (reported separately) does not turn every repo check into a permissions error."""
+        login = (self.ident or {}).get("gh_login")
+        if login:
+            p = run(["gh", "auth", "token", "--hostname", "github.com", "--user", login])
+            if p.returncode == 0 and p.stdout.strip():
+                self._token = p.stdout.strip()
+                return
+            self.notes.append(f"gh has no login for mapped account '{login}'; reading GitHub as the active account")
+
+    def gh(self, *args: str, as_active: bool = False, input: str | None = None) -> str:
+        env = os.environ.copy()
+        if self._token and not as_active:
+            env["GH_TOKEN"] = self._token
+        p = run(["gh", *args], env=env, input=input)
+        if p.returncode != 0:
+            err = (p.stderr or p.stdout).strip()
+            m = re.search(r"HTTP (\d{3})", err)
+            http = int(m.group(1)) if m else None
+            if http == 401 or "Bad credentials" in err:
+                raise GhAuthError(AUTH_HELP, 401)
+            if http == 403 and "Upgrade to GitHub" in err:
+                raise PlanUnavailable(err, 403)
+            raise GhError(err, http)
+        return p.stdout
+
+    def gh_json(self, *args: str, **kw):
+        out = self.gh(*args, **kw)
+        return json.loads(out) if out.strip() else None
+
+    def cached(self, key: str, fn: Callable):
+        if key not in self._cache:
+            try:
+                self._cache[key] = ("ok", fn())
+            except GhAuthError as e:
+                self.github_unavailable = AUTH_HELP
+                self._cache[key] = ("err", e)
+            except GhError as e:
+                self._cache[key] = ("err", e)
+        status, val = self._cache[key]
+        if status == "err":
+            raise val
+        return val
+
+    def invalidate(self):
+        self._cache.clear()
+
+    @property
+    def slug(self) -> str:
+        return f"{self.owner}/{self.repo}"
+
+    # -- GitHub data sources
+
+    def repo_info(self) -> dict:
+        """GraphQL first: readable without admin. REST fills any gaps."""
+        def fetch():
+            q = """query($o:String!,$n:String!){repository(owner:$o,name:$n){
+                mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed deleteBranchOnMerge
+                mergeCommitTitle mergeCommitMessage viewerPermission defaultBranchRef{name}}}"""
+            d = self.gh_json("api", "graphql", "-f", f"query={q}", "-f", f"o={self.owner}",
+                             "-f", f"n={self.repo}")
+            r = (d or {}).get("data", {}).get("repository") or {}
+            info = {
+                "allow_merge_commit": r.get("mergeCommitAllowed"),
+                "allow_squash_merge": r.get("squashMergeAllowed"),
+                "allow_rebase_merge": r.get("rebaseMergeAllowed"),
+                "delete_branch_on_merge": r.get("deleteBranchOnMerge"),
+                "merge_commit_title": r.get("mergeCommitTitle"),
+                "merge_commit_message": r.get("mergeCommitMessage"),
+                "viewer_permission": r.get("viewerPermission"),
+                "default_branch": (r.get("defaultBranchRef") or {}).get("name"),
+            }
+            if any(v is None for v in info.values()):
+                try:
+                    rest = self.gh_json("api", f"repos/{self.slug}")
+                    for k in info:
+                        if info[k] is None and rest.get(k) is not None:
+                            info[k] = rest[k]
+                    if info["default_branch"] is None:
+                        info["default_branch"] = rest.get("default_branch")
+                except GhAuthError:
+                    raise
+                except GhError:
+                    pass
+            return info
+        return self.cached("repo_info", fetch)
+
+    @property
+    def is_admin(self) -> bool:
+        return self.repo_info().get("viewer_permission") == "ADMIN"
+
+    @property
+    def default_branch(self) -> str:
+        b = self.repo_info().get("default_branch")
+        if not b:
+            raise GhError("could not read the default branch")
+        return b
+
+    def branch_rules(self) -> list[dict]:
+        return self.cached("rules", lambda: self.gh_json(
+            "api", f"repos/{self.slug}/rules/branches/{self.default_branch}") or [])
+
+    def classic_protection(self) -> dict | None:
+        """None = no classic protection. Raises GhError if it could not be read."""
+        def fetch():
+            try:
+                return self.gh_json("api", f"repos/{self.slug}/branches/{self.default_branch}/protection")
+            except GhError as e:
+                if "Branch not protected" in str(e):
+                    return None
+                raise
+        return self.cached("classic", fetch)
+
+    def ruleset(self, rid: int) -> dict:
+        return self.cached(f"ruleset:{rid}", lambda: self.gh_json("api", f"repos/{self.slug}/rulesets/{rid}"))
+
+
+# --------------------------------------------------------------------------- shared check helpers
+
+def need_github(ctx: Context) -> Result | None:
+    if ctx.github_unavailable:
+        status = SKIP if not ctx.is_github else UNKNOWN
+        return Result(status, ctx.github_unavailable)
+    return None
+
+
+def unknown_from(e: Exception, what: str) -> Result:
+    return Result(UNKNOWN, f"couldn't read {what}: {e}")
+
+
+def rules_of(ctx: Context, rtype: str) -> list[dict]:
+    return [r for r in ctx.branch_rules() if r.get("type") == rtype]
+
+
+def where(rule: dict) -> str:
+    return f"ruleset {rule.get('ruleset_id')} ({rule.get('ruleset_source_type')} {rule.get('ruleset_source')})"
+
+
+def classic_or_note(ctx: Context) -> tuple[dict | None, str | None]:
+    """Classic protection, or (None, note) when it could not be read (non-admin)."""
+    try:
+        return ctx.classic_protection(), None
+    except GhAuthError:
+        raise
+    except GhError as e:
+        return None, f"classic branch protection unreadable ({e})"
+
+
+RULESET_UI = "Settings → Rules → Rulesets → (ruleset targeting the default branch)"
+NEW_RULESET_NAME = "repo-standards: default branch"
+
+
+def repo_ruleset_id(ctx: Context, prefer_type: str | None = None) -> int | None:
+    """A repo-owned ruleset on the default branch to edit: one holding prefer_type, else any."""
+    own = [r for r in ctx.branch_rules() if r.get("ruleset_source_type") == "Repository"]
+    for r in own:
+        if r.get("type") == prefer_type:
+            return r["ruleset_id"]
+    return own[0]["ruleset_id"] if own else None
+
+
+def ruleset_fix(ctx: Context, summary: str, mutate: Callable[[list[dict]], list[dict]],
+                rid: int | None) -> Fix | None:
+    """Fix that edits ruleset `rid` (PUT of its rules only, so bypass actors etc. are kept)
+    or creates a new ruleset on ~DEFAULT_BRANCH when rid is None. Admin only."""
+    if not ctx.is_admin:
+        return None
+    if rid is None:
+        body = {"name": NEW_RULESET_NAME, "target": "branch", "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                "rules": mutate([])}
+        cmd = ["api", "-X", "POST", f"repos/{ctx.slug}/rulesets", "--input", "-"]
+        preview = json.dumps(body, indent=2)
+        return Fix(summary + f" (new ruleset '{NEW_RULESET_NAME}')", ["gh " + " ".join(cmd) + "  <<< body"],
+                   lambda: ctx.gh(*cmd, input=json.dumps(body)), note="body:\n" + preview)
+    before = ctx.ruleset(rid)["rules"]
+    after = mutate(copy.deepcopy(before))
+    changed_before = [r for r in before if r not in after]
+    changed_after = [r for r in after if r not in before]
+    cmd = ["api", "-X", "PUT", f"repos/{ctx.slug}/rulesets/{rid}", "--input", "-"]
+
+    def apply():
+        current = ctx.gh_json("api", f"repos/{ctx.slug}/rulesets/{rid}")["rules"]  # re-read: no stale writes
+        ctx.gh(*cmd, input=json.dumps({"rules": mutate(current)}))
+    note = (f"ruleset {rid} '{ctx.ruleset(rid).get('name')}'\n  remove: {json.dumps(changed_before)}"
+            f"\n  add:    {json.dumps(changed_after)}")
+    return Fix(summary + f" (ruleset {rid})", ["gh " + " ".join(cmd) + "  <<< {rules: ...}"], apply, note=note)
+
+
+def pr_rule(method: str) -> dict:
+    return {"type": "pull_request", "parameters": {
+        "required_approving_review_count": 0, "dismiss_stale_reviews_on_push": False,
+        "require_code_owner_review": False, "require_last_push_approval": False,
+        "required_review_thread_resolution": False, "allowed_merge_methods": [method]}}
+
+
+# --------------------------------------------------------------------------- identity checks
+
+@check("identity.git-config", "identity", "Repo-local git identity")
+def check_git_identity(ctx: Context) -> Result:
+    if not ctx.owner:
+        return Result(UNKNOWN, f"no owner: no '{ctx.remote}' remote. Pass --owner <owner> to check identity")
+    if not ctx.ident or not ctx.ident.get("git_email"):
+        return Result(UNKNOWN, f"owner '{ctx.owner}' has no git_email in the standards file")
+    want = {"user.email": ctx.ident["git_email"], "user.name": ctx.ident.get("git_name")}
+    require_local = ctx.std["identity"]["require_local"]
+    problems, details = [], []
+    for key, expected in want.items():
+        if expected is None:
+            continue
+        local = git(ctx.root, "config", "--local", "--get", key)
+        effective = git(ctx.root, "config", "--get", key)
+        if local == expected or (not require_local and effective == expected):
+            continue
+        if local is None and effective == expected:
+            problems.append(key)
+            details.append(f"{key}: not set locally; only matches via global/include config ({effective})")
+        else:
+            problems.append(key)
+            details.append(f"{key}: local={local!r} effective={effective!r}, want {expected!r}")
+    if not problems:
+        return Result(PASS, f"{want['user.email']}" + (f" / {want['user.name']}" if want['user.name'] else ""))
+    cmds = [f"git config --local {k} {want[k]!r}" for k in problems]
+    return Result(FAIL, f"repo-local identity is not {ctx.owner}'s", details,
+                  fix=Fix("Set repo-local git identity", cmds,
+                          lambda: [git(ctx.root, "config", "--local", k, want[k]) for k in problems]))
+
+
+@check("identity.gh-account", "identity", "Active gh account")
+def check_gh_account(ctx: Context) -> Result:
+    if not ctx.owner:
+        return Result(UNKNOWN, "no owner: pass --owner <owner>")
+    if not ctx.ident or not ctx.ident.get("gh_login"):
+        return Result(UNKNOWN, f"owner '{ctx.owner}' has no gh_login in the standards file")
+    want = ctx.ident["gh_login"]
+    p = run(["gh", "auth", "status", "--hostname", "github.com", "--json", "hosts"])
+    try:
+        accounts = json.loads(p.stdout)["hosts"].get("github.com", [])
+    except (ValueError, KeyError):
+        return Result(UNKNOWN, f"couldn't read `gh auth status`: {(p.stderr or p.stdout).strip()}")
+    active = next((a for a in accounts if a.get("active")), None)
+    mine = next((a for a in accounts if a.get("login") == want), None)
+    if active and active.get("state") != "success":
+        return Result(UNKNOWN, f"active gh account '{active.get('login')}' is not authenticated "
+                      f"({active.get('state')}). Run `gh auth status` / `gh auth login`.")
+    if active and active.get("login") == want:
+        return Result(PASS, want)
+    if not mine:
+        return Result(FAIL, f"gh has no login for '{want}'",
+                      manual=[f"gh auth login --hostname github.com   # sign in as {want}"])
+    if mine.get("state") != "success":
+        return Result(FAIL, f"gh login for '{want}' is not valid ({mine.get('state')})",
+                      manual=["gh auth status", f"gh auth login --hostname github.com   # re-auth {want}"])
+    cmd = ["gh", "auth", "switch", "--hostname", "github.com", "--user", want]
+
+    def apply():
+        p = run(cmd)
+        if p.returncode != 0:
+            raise RuntimeError(p.stderr.strip())
+    return Result(FAIL, f"active account is '{active.get('login') if active else None}', want '{want}'",
+                  fix=Fix(f"Switch gh to {want}", [" ".join(cmd)], apply,
+                          note="this changes the active gh account for every repo, not just this one"))
+
+
+# --------------------------------------------------------------------------- settings checks
+
+def settings_check(ctx: Context, keys: list[str], label: str) -> Result:
+    if (r := need_github(ctx)):
+        return r
+    try:
+        info = ctx.repo_info()
+    except GhError as e:
+        return unknown_from(e, "repo settings")
+    want = {k: ctx.std["settings"].get(k) for k in keys if ctx.std["settings"].get(k) is not None}
+    if not want:
+        return Result(SKIP, "not configured")
+    unreadable = [k for k in want if info.get(k) is None]
+    wrong = {k: info[k] for k in want if info.get(k) is not None and info[k] != want[k]}
+    details = [f"{k}: is {info[k]!r}, want {want[k]!r}" for k in wrong]
+    details += [f"{k}: unreadable (needs admin via REST)" for k in unreadable]
+    if not wrong and not unreadable:
+        return Result(PASS, ", ".join(f"{k}={v}" for k, v in want.items()))
+    if not wrong:
+        return Result(UNKNOWN, f"couldn't read {', '.join(unreadable)}", details)
+    # PATCH sends title+message together: GitHub validates them as a pair.
+    patch = dict(wrong)
+    if {"merge_commit_title", "merge_commit_message"} & patch.keys():
+        patch["merge_commit_title"] = want.get("merge_commit_title", info.get("merge_commit_title"))
+        patch["merge_commit_message"] = want.get("merge_commit_message", info.get("merge_commit_message"))
+    patch = {k: want.get(k, v) for k, v in patch.items()}
+    args = []
+    for k, v in patch.items():
+        args += ["-F" if isinstance(v, bool) else "-f", f"{k}={str(v).lower() if isinstance(v, bool) else v}"]
+    cmd = ["api", "-X", "PATCH", f"repos/{ctx.slug}", *args]
+    manual = [f"GitHub → {ctx.slug} → Settings → General → Pull Requests: " +
+              "; ".join(f"{k} → {v}" for k, v in patch.items())]
+    res = Result(FAIL, f"{label} differ", details, manual=manual)
+    if ctx.is_admin:
+        res.fix = Fix(f"Update {label}", ["gh " + " ".join(cmd)], lambda: ctx.gh(*cmd))
+        res.manual = []
+    else:
+        res.details.append("you are not an admin of this repo; change it manually or ask an admin")
+    return res
+
+
+@check("settings.merge-methods", "settings", "Merge methods (merge commit only)")
+def check_merge_methods(ctx):
+    return settings_check(ctx, ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"], "merge methods")
+
+
+@check("settings.merge-commit-message", "settings", "Merge commit title/message (PR title/body)")
+def check_merge_message(ctx):
+    return settings_check(ctx, ["merge_commit_title", "merge_commit_message"], "merge commit message settings")
+
+
+@check("settings.delete-branch", "settings", "Delete head branch on merge")
+def check_delete_branch(ctx):
+    return settings_check(ctx, ["delete_branch_on_merge"], "branch deletion setting")
+
+
+# --------------------------------------------------------------------------- protection checks
+
+PLAN_MSG = ("rulesets and branch protection are unavailable for this private repo on its current plan, "
+            "so nothing is enforced on the default branch")
+PLAN_FIX = "make the repo public, or upgrade the owner's plan (GitHub Pro for users, Team for orgs)"
+
+
+def protection_prelude(ctx: Context, when_unavailable: Result | None = None) -> Result | None:
+    """when_unavailable: this check's definite answer if the plan has no rulesets at all."""
+    if (r := need_github(ctx)):
+        return r
+    try:
+        ctx.branch_rules()
+    except PlanUnavailable:
+        return when_unavailable or Result(FAIL, PLAN_MSG, manual=[PLAN_FIX])
+    except GhError as e:
+        return unknown_from(e, "default-branch rules")
+    return None
+
+
+@check("protection.require-pr", "protection", "PRs required on default branch")
+def check_require_pr(ctx):
+    if not ctx.std["protection"].get("require_pull_request"):
+        return Result(SKIP, "not required by standards")
+    if (r := protection_prelude(ctx)):
+        return r
+    prs = rules_of(ctx, "pull_request")
+    if prs:
+        return Result(PASS, f"via {where(prs[0])}")
+    classic, note = classic_or_note(ctx)
+    if classic and classic.get("required_pull_request_reviews") is not None:
+        return Result(PASS, "via classic branch protection")
+    if note:
+        return Result(UNKNOWN, f"no ruleset requires PRs into {ctx.default_branch}; {note}")
+    method = ctx.std["protection"].get("required_merge_method") or "merge"
+    res = Result(FAIL, f"nothing requires a PR to merge into {ctx.default_branch}",
+                 manual=[f"{RULESET_UI}: add 'Require a pull request before merging', allowed merge methods: {method}"])
+    res.fix = ruleset_fix(ctx, "Require a pull request", lambda rules: rules + [pr_rule(method)],
+                          repo_ruleset_id(ctx))
+    if res.fix:
+        res.manual = []
+    return res
+
+
+@check("protection.no-linear-history", "protection", "No required linear history")
+def check_linear_history(ctx):
+    if not ctx.std["protection"].get("forbid_linear_history"):
+        return Result(SKIP, "not forbidden by standards")
+    if (r := protection_prelude(ctx, Result(PASS, "no rules can exist on this plan, so merge commits aren't blocked"))):
+        return r
+    hits = rules_of(ctx, "required_linear_history")
+    classic, note = classic_or_note(ctx)
+    classic_hit = bool(classic and (classic.get("required_linear_history") or {}).get("enabled"))
+    if not hits and not classic_hit:
+        if note:
+            return Result(UNKNOWN, f"no ruleset requires linear history; {note}")
+        return Result(PASS, "merge commits are not blocked")
+    details = [f"required_linear_history in {where(h)}" for h in hits]
+    manual = [f"{RULESET_UI}: untick 'Require linear history'" for _ in hits[:1]]
+    if classic_hit:
+        details.append("required_linear_history in classic branch protection")
+        manual.append(f"Settings → Branches → {ctx.default_branch} protection rule: untick 'Require linear history'")
+    res = Result(FAIL, "linear history is required; it silently blocks merge commits", details, manual=manual)
+    own = sorted({h["ruleset_id"] for h in hits if h.get("ruleset_source_type") == "Repository"})
+    all_ids = {h["ruleset_id"] for h in hits}
+    if len(own) == 1 and len(all_ids) == 1 and not classic_hit:  # the common case: one repo ruleset
+        res.fix = ruleset_fix(ctx, "Remove 'require linear history'",
+                              lambda rules: [r for r in rules if r.get("type") != "required_linear_history"], own[0])
+        if res.fix:
+            res.manual = []
+    if len(own) < len(all_ids):
+        res.details.append("some rules come from an org ruleset: change it at the org level")
+    return res
+
+
+@check("protection.merge-method", "protection", "PR rule allows merge commits")
+def check_merge_method(ctx):
+    method = ctx.std["protection"].get("required_merge_method")
+    if not method:
+        return Result(SKIP, "not configured")
+    if (r := protection_prelude(ctx, Result(SKIP, "no rulesets on this plan (see protection.require-pr)"))):
+        return r
+    prs = rules_of(ctx, "pull_request")
+    if not prs:
+        return Result(SKIP, "no pull_request rule (see protection.require-pr)")
+    bad = [p for p in prs if "allowed_merge_methods" in (p.get("parameters") or {})
+           and method not in p["parameters"]["allowed_merge_methods"]]
+    if not bad:
+        return Result(PASS, f"'{method}' allowed in every pull_request rule")
+    details = [f"{where(p)} allows {p['parameters']['allowed_merge_methods']}" for p in bad]
+    res = Result(FAIL, f"a pull_request rule does not allow '{method}'", details,
+                 manual=[f"{RULESET_UI}: 'Require a pull request' → Allowed merge methods: add {method}"])
+    own = sorted({p["ruleset_id"] for p in bad if p.get("ruleset_source_type") == "Repository"})
+    if len(own) == 1 and len(own) == len({p["ruleset_id"] for p in bad}):
+        def mutate(rules):
+            for r in rules:
+                ms = (r.get("parameters") or {}).get("allowed_merge_methods")
+                if r.get("type") == "pull_request" and ms is not None and method not in ms:
+                    ms.append(method)
+            return rules
+        res.fix = ruleset_fix(ctx, f"Allow '{method}' in the pull_request rule", mutate, own[0])
+        if res.fix:
+            res.manual = []
+    elif len(own) != len({p["ruleset_id"] for p in bad}):
+        res.details.append("some rules come from an org ruleset: change it at the org level")
+    return res
+
+
+@check("protection.required-checks", "protection", "PR title check is required")
+def check_required_checks(ctx):
+    wanted = ctx.std["protection"].get("required_checks") or []
+    if not wanted:
+        return Result(SKIP, "no required checks configured")
+    if (r := protection_prelude(ctx)):
+        return r
+    have = {c.get("context") for r_ in rules_of(ctx, "required_status_checks")
+            for c in (r_.get("parameters") or {}).get("required_status_checks", [])}
+    classic, note = classic_or_note(ctx)
+    if classic:
+        rsc = classic.get("required_status_checks") or {}
+        have |= set(rsc.get("contexts") or []) | {c.get("context") for c in rsc.get("checks") or []}
+    missing = [c for c in wanted if c not in have]
+    if not missing:
+        return Result(PASS, ", ".join(wanted))
+    if note and missing:
+        return Result(UNKNOWN, f"not required by any ruleset: {', '.join(missing)}; {note}")
+    res = Result(FAIL, f"not required to merge: {', '.join(missing)}",
+                 [f"required now: {sorted(have) or 'none'}"],
+                 manual=[f"{RULESET_UI}: 'Require status checks to pass' → add {', '.join(missing)} (source: GitHub Actions)"])
+    new = [{"context": c, "integration_id": GITHUB_ACTIONS_APP_ID} for c in missing]
+
+    def mutate(rules):
+        for r in rules:
+            if r.get("type") == "required_status_checks":
+                r.setdefault("parameters", {}).setdefault("required_status_checks", []).extend(new)
+                return rules
+        return rules + [{"type": "required_status_checks", "parameters": {
+            "strict_required_status_checks_policy": False, "do_not_enforce_on_create": False,
+            "required_status_checks": new}}]
+    res.fix = ruleset_fix(ctx, f"Require {', '.join(missing)}", mutate,
+                          repo_ruleset_id(ctx, "required_status_checks"))
+    if res.fix:
+        res.manual = []
+        res.fix.note += ("\n  note: the check only reports once the workflow is on the PR's branch; "
+                         "add the workflow first")
+    return res
+
+
+# --------------------------------------------------------------------------- commits checks
+
+@check("commits.pr-title-workflow", "commits", "Conventional Commits PR title workflow")
+def check_pr_title_workflow(ctx):
+    cfg = ctx.std["commits"]
+    if not cfg.get("pr_title_workflow"):
+        return Result(SKIP, "not required by standards")
+    path = cfg["workflow_path"]
+    if ctx.github_unavailable:
+        if (ctx.root / path).exists():
+            return Result(PASS, f"{path} in working tree (default branch not checked: {ctx.github_unavailable})")
+        r = need_github(ctx)
+        return Result(r.status, f"{path} not in working tree; {ctx.github_unavailable}")
+    try:
+        branch = ctx.default_branch
+        ctx.gh("api", f"repos/{ctx.slug}/contents/{path}?ref={branch}", "--silent")
+        return Result(PASS, f"{path} on {branch}")
+    except GhAuthError as e:
+        return unknown_from(e, path)
+    except GhError as e:
+        if e.http != 404:
+            return unknown_from(e, path)
+    details = []
+    try:
+        prs = ctx.gh_json("pr", "list", "--repo", ctx.slug, "--head", cfg["branch"],
+                          "--state", "open", "--json", "number,url")
+        if prs:
+            return Result(FAIL, f"{path} not on {branch} yet; PR open: {prs[0]['url']}",
+                          manual=["review and merge the open PR"])
+    except GhError as e:
+        details.append(f"couldn't look for an existing PR: {e}")
+    res = Result(FAIL, f"{path} missing on {branch}", details)
+    tmpl = Path(cfg["template"])
+    if not tmpl.is_file():
+        res.details.append(f"template not found: {tmpl}")
+        return res
+    title = "ci: add Conventional Commits PR title check"
+    res.fix = Fix(f"Open a PR adding {path}", [
+        f"git worktree add -b {cfg['branch']} <tmp> {ctx.remote}/{branch}",
+        f"cp {tmpl} <tmp>/{path} && git commit -m '{title}'",
+        f"git push -u {ctx.remote} {cfg['branch']}",
+        f"gh pr create --base {branch} --head {cfg['branch']} --title '{title}'"],
+        lambda: open_workflow_pr(ctx, tmpl, path, branch, cfg["branch"], title),
+        note="uses a temporary worktree, so your checkout is untouched; never pushes to the default branch")
+    return res
+
+
+def open_workflow_pr(ctx: Context, tmpl: Path, path: str, base: str, head: str, title: str):
+    # The whole point: never commit or open a PR as the wrong identity.
+    for cid in ("identity.git-config", "identity.gh-account"):
+        chk = next(c for c in CHECKS if c.id == cid)
+        r = chk.fn(ctx)
+        if r.status != PASS:
+            raise RuntimeError(f"refusing: {chk.title} is {r.status} ({r.message}). Fix identity first.")
+
+    def g(*a, cwd=ctx.root):
+        p = run(["git", *a], cwd=cwd)
+        if p.returncode != 0:
+            raise RuntimeError(f"git {' '.join(a)}: {(p.stderr or p.stdout).strip()}")
+        return p.stdout.strip()
+
+    g("fetch", ctx.remote, base)
+    if run(["git", "ls-remote", "--exit-code", "--heads", ctx.remote, head], cwd=ctx.root).returncode == 0:
+        raise RuntimeError(f"branch '{head}' already exists on {ctx.remote}; open or finish its PR manually")
+    if git(ctx.root, "rev-parse", "--verify", "--quiet", f"refs/heads/{head}") is not None:
+        raise RuntimeError(f"local branch '{head}' already exists; delete or rename it and re-run")
+    tmp = Path(tempfile.mkdtemp(prefix="repo-standards-"))
+    wt = tmp / "wt"
+    g("worktree", "add", "-b", head, str(wt), f"{ctx.remote}/{base}")
+    pushed = False
+    try:
+        dest = wt / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tmpl, dest)
+        g("add", path, cwd=wt)
+        g("commit", "-m", title, cwd=wt)
+        g("push", "-u", ctx.remote, head, cwd=wt)
+        pushed = True
+        body = ("Adds a check that the PR title is a Conventional Commit. The PR title "
+                "becomes the merge commit subject (repo setting: merge commit title = PR title).\n\n"
+                "Opened by `repo-standards --fix`.")
+        url = ctx.gh("pr", "create", "--repo", ctx.slug, "--base", base, "--head", head,
+                     "--title", title, "--body", body).strip()
+        print(f"           opened {url}")
+    finally:
+        run(["git", "worktree", "remove", "--force", str(wt)], cwd=ctx.root)
+        shutil.rmtree(tmp, ignore_errors=True)
+        if pushed:
+            run(["git", "branch", "-D", head], cwd=ctx.root)  # it lives on the remote now
+
+
+# --------------------------------------------------------------------------- optional extras
+
+def extras(ctx: Context) -> list[str]:
+    out = []
+    if not (ctx.root / ".github/workflows/version-bump.yml").exists():
+        out.append("Auto version bump (optional, not checked): see ~/projects/jeffgpt/.github/workflows/"
+                   "version-bump.yml. Needs a deploy-key secret plus a ruleset bypass.")
+    return out
+
+
+# --------------------------------------------------------------------------- output
+
+COLORS = {PASS: "32", FAIL: "31", UNKNOWN: "33", SKIP: "90"}
+
+
+class Out:
+    def __init__(self, color: bool):
+        self.color = color
+
+    def c(self, code: str, s: str) -> str:
+        return f"\033[{code}m{s}\033[0m" if self.color else s
+
+    def status(self, s: str) -> str:
+        return self.c(COLORS[s], f"{s:<7}")
+
+
+def print_result(out: Out, chk: Check, res: Result, fix_mode: bool):
+    print(f"  {out.status(res.status)} {chk.title}: {res.message}")
+    for d in res.details:
+        print(f"           - {d}")
+    if res.status == FAIL:
+        if res.fix and not fix_mode:
+            print(out.c("36", f"           fix available (--fix): {'; '.join(res.fix.commands)}"))
+        for m in res.manual:
+            print(out.c("36", f"           manual: {m}"))
+
+
+# --------------------------------------------------------------------------- fixing
+
+def ask(prompt: str) -> bool:
+    try:
+        return input(prompt).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def apply_fixes(ctx: Context, out: Out, results: list[tuple[Check, Result]]):
+    fixable = [(c, r) for c, r in results if r.status == FAIL and r.fix]
+    if not fixable:
+        print("\nfix: nothing this tool can change automatically")
+        return results
+    if not sys.stdin.isatty():
+        print("\nfix: stdin is not a terminal; not applying anything (fixes need a yes per change)")
+        return results
+    print(f"\nfix: {len(fixable)} change(s) available")
+    final = dict((c.id, r) for c, r in results)
+    for chk, res in fixable:
+        # Re-run first: an earlier fix (e.g. gh account switch) may have changed this one.
+        ctx.invalidate()
+        res = chk.fn(ctx)
+        if res.status != FAIL or not res.fix:
+            print(f"\n  {chk.title}: now {res.status}, skipping")
+            final[chk.id] = res
+            continue
+        print(f"\n  {out.c('1', res.fix.summary)}")
+        for cmd in res.fix.commands:
+            print(f"    $ {cmd}")
+        if res.fix.note:
+            for line in res.fix.note.splitlines():
+                print(out.c("90", f"    {line}"))
+        if not ask("    apply? [y/N] "):
+            print("    skipped")
+            continue
+        try:
+            res.fix.apply()
+        except (GhError, RuntimeError, OSError) as e:
+            print(out.c("31", f"    failed: {e}"))
+            for m in res.manual:
+                print(out.c("36", f"    manual: {m}"))
+            continue
+        ctx.invalidate()
+        after = chk.fn(ctx)
+        final[chk.id] = after
+        print(f"    {out.status(after.status)} {after.message}")
+    return [(c, final[c.id]) for c, _ in results]
+
+
+# --------------------------------------------------------------------------- main
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("path", nargs="?", default=".", help="repository path (default: .)")
+    ap.add_argument("--fix", action="store_true", help="offer each available fix and ask before applying")
+    ap.add_argument("--only", action="append", choices=GROUP_ORDER, help="run only these groups (repeatable)")
+    ap.add_argument("--remote", default="origin")
+    ap.add_argument("--owner", help="override the owner derived from the remote")
+    ap.add_argument("--config", type=Path, default=CONFIG_PATH)
+    ap.add_argument("--quiet", action="store_true", help="print only non-passing results")
+    ap.add_argument("--no-color", action="store_true")
+    args = ap.parse_args(argv)
+
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=Path(args.path).expanduser())
+    if top.returncode != 0:
+        print(f"repo-standards: {args.path} is not inside a git repository", file=sys.stderr)
+        return 3
+    ctx = Context(Path(top.stdout.strip()), args.remote, args.owner, args.config.expanduser())
+    out = Out(sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ)
+
+    if not args.quiet:
+        where_ = ctx.slug if ctx.owner else "(no owner)"
+        print(f"repo-standards: {ctx.root}  [{where_}{'' if ctx.is_github else ', not GitHub'}]")
+        if ctx.ident:
+            print(f"  standards for owner '{ctx.owner}': gh {ctx.ident.get('gh_login')}, "
+                  f"git {ctx.ident.get('git_email')}")
+    for n in filter(None, [ctx.config_warning, *ctx.notes]):
+        print(out.c("33", f"  note: {n}"))
+
+    groups = args.only or GROUP_ORDER
+    results: list[tuple[Check, Result]] = []
+    for group in GROUP_ORDER:
+        if group not in groups:
+            continue
+        if not args.quiet:
+            print(f"\n{group}")
+        for chk in (c for c in CHECKS if c.group == group):
+            try:
+                res = chk.fn(ctx)
+            except GhAuthError:
+                res = Result(UNKNOWN, ctx.github_unavailable or "gh authentication failed")
+            except GhError as e:
+                res = unknown_from(e, "GitHub")
+            results.append((chk, res))
+            if res.status != PASS or not args.quiet:
+                print_result(out, chk, res, args.fix)
+
+    if ctx.github_unavailable and "401" in ctx.github_unavailable:
+        print(out.c("31", f"\n  ! {ctx.github_unavailable}"))
+
+    if not args.quiet:
+        ex = extras(ctx)
+        if ex:
+            print("\noptional extras")
+            for e in ex:
+                print(f"  - {e}")
+
+    if args.fix:
+        results = apply_fixes(ctx, out, results)
+
+    counts = {s: sum(1 for _, r in results if r.status == s) for s in (PASS, FAIL, UNKNOWN, SKIP)}
+    if not args.quiet:
+        print("\n" + "  ".join(f"{out.status(s).strip()} {n}" for s, n in counts.items()))
+    if counts[FAIL]:
+        return 1
+    return 2 if counts[UNKNOWN] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
