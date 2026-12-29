@@ -504,7 +504,7 @@ def settings_check(ctx: Context, keys: list[str], label: str) -> Result:
     cmd = ["api", "-X", "PATCH", f"repos/{ctx.slug}", *args]
     manual = [f"GitHub → {ctx.slug} → Settings → General → Pull Requests: " +
               "; ".join(f"{k} → {v}" for k, v in patch.items())]
-    res = Result(FAIL, f"{label} differ", details, manual=manual)
+    res = Result(FAIL, f"{label} not set to standard", details, manual=manual)
     if ctx.is_admin:
         res.fix = Fix(f"Update {label}", ["gh " + " ".join(cmd)], lambda: ctx.gh(*cmd))
         res.manual = []
@@ -789,8 +789,8 @@ class Out:
     def c(self, code: str, s: str) -> str:
         return f"\033[{code}m{s}\033[0m" if self.color else s
 
-    def status(self, s: str) -> str:
-        return self.c(COLORS[s], f"{s:<7}")
+    def status(self, s: str, pad: bool = True) -> str:
+        return self.c(COLORS[s], f"{s:<7}" if pad else s)
 
 
 def print_result(out: Out, chk: Check, res: Result, fix_mode: bool):
@@ -917,7 +917,7 @@ def main(argv: list[str] | None = None) -> int:
 
     counts = {s: sum(1 for _, r in results if r.status == s) for s in (PASS, FAIL, UNKNOWN, SKIP)}
     if not args.quiet:
-        print("\n" + "  ".join(f"{out.status(s).strip()} {n}" for s, n in counts.items()))
+        print("\n" + "  ".join(f"{out.status(s, pad=False)} {n}" for s, n in counts.items()))
     if counts[FAIL]:
         return 1
     return 2 if counts[UNKNOWN] else 0
