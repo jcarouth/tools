@@ -1,0 +1,27 @@
+name: PR Title
+
+# The PR title becomes the merge commit subject (repo setting: merge commit
+# title = PR title), and version-bump.yml derives the release level from that
+# subject. A non-conventional title silently becomes a patch release, so the
+# title is a required status check on main.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  conventional-title:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Title is a Conventional Commit
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if printf '%s' "$TITLE" | grep -qE '^(feat|fix|docs|chore|refactor|perf|test|build|ci|style|revert)(\([a-z0-9._/-]+\))?!?: .+'; then
+            echo "ok: $TITLE"
+          else
+            echo "::error::PR title must be a Conventional Commit, e.g. 'feat(review): add X' or 'fix!: drop Y'. It becomes the merge commit subject that sets the version bump."
+            exit 1
+          fi
