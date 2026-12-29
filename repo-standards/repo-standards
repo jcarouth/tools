@@ -769,9 +769,17 @@ def open_workflow_pr(ctx: Context, tmpl: Path, path: str, base: str, head: str, 
 
 # --------------------------------------------------------------------------- optional extras
 
+# Files that show a repo already automates releases, so the version-bump extra is noise there.
+RELEASE_AUTOMATION = [
+    ".github/workflows/version-bump.yml",
+    "release-please-config.json",
+    ".release-please-manifest.json",
+]
+
+
 def extras(ctx: Context) -> list[str]:
     out = []
-    if not (ctx.root / ".github/workflows/version-bump.yml").exists():
+    if not any((ctx.root / f).exists() for f in RELEASE_AUTOMATION):
         out.append("Auto version bump (optional, not checked): see ~/projects/jeffgpt/.github/workflows/"
                    "version-bump.yml. Needs a deploy-key secret plus a ruleset bypass.")
     return out
